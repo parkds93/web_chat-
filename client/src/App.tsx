@@ -9,18 +9,16 @@ import {
   LogOut,
   MessageCircleHeart,
   Moon,
-  RefreshCw,
   Send,
   Sun,
 } from "lucide-react";
-import { getOrCreateClientId, P2PChatClient, type ConnectionStatus } from "./p2p";
-import type { ChatMessage, ChatUser, TimelineItem } from "./types";
+import { FirebaseChatClient, getOrCreateClientId } from "./firebaseChat";
+import type { ChatMessage, ChatUser } from "./types";
 
 const QUICK_REACTIONS = ["❤️", "😂", "👍", "🥺"];
-const SESSION_KEY = "private_chat_active_session";
+const SESSION_KEY = "private_chat_active_session_v2";
 
 interface SavedSession {
-  mode: "create" | "join";
   roomCode: string;
   nickname: string;
   passcode: string;
@@ -28,10 +26,10 @@ interface SavedSession {
 
 function loadSavedSession(): SavedSession | null {
   try {
-    const raw = sessionStorage.getItem(SESSION_KEY);
+    const raw = localStorage.getItem(SESSION_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as SavedSession;
-    if (parsed && parsed.roomCode && parsed.nickname && (parsed.mode === "create" || parsed.mode === "join")) {
+    if (parsed && parsed.roomCode && parsed.nickname) {
       return parsed;
     }
   } catch {
@@ -43,40 +41,12 @@ function loadSavedSession(): SavedSession | null {
 function saveSession(session: SavedSession | null) {
   try {
     if (!session) {
-      sessionStorage.removeItem(SESSION_KEY);
+      localStorage.removeItem(SESSION_KEY);
     } else {
-      sessionStorage.setItem(SESSION_KEY, JSON.stringify(session));
+      localStorage.setItem(SESSION_KEY, JSON.stringify(session));
     }
   } catch {
     // ignore
-  }
-}
-
-function loadSavedTimeline(roomCode: string): TimelineItem[] {
-  try {
-    const raw = sessionStorage.getItem(`private_chat_timeline_${roomCode}`);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
-  } catch {
-    return [];
-  }
-}
-
-function saveTimeline(roomCode: string, items: TimelineItem[]) {
-  try {
-    // Keep last 120 items; drop large inline images only if storage quota is exceeded
-    const trimmed = items.slice(-120);
-    sessionStorage.setItem(`private_chat_timeline_${roomCode}`, JSON.stringify(trimmed));
-  } catch {
-    try {
-      const textOnly = items
-        .slice(-80)
-        .filter((item) => item.kind !== "message" || item.type !== "image");
-      sessionStorage.setItem(`private_chat_timeline_${roomCode}`, JSON.stringify(textOnly));
-    } catch {
-      // ignore quota errors
-    }
   }
 }
 
@@ -96,31 +66,6 @@ function formatTime(ts: number): string {
   });
 }
 
-function applyReactionToggle(
-  prev: TimelineItem[],
-  messageId: string,
-  emoji: string,
-  actorClientId: string
-): TimelineItem[] {
-  return prev.map((item) => {
-    if (item.kind !== "message" || item.id !== messageId) return item;
-    const reactions: Record<string, string[]> = { ...(item.reactions || {}) };
-    const list = Array.isArray(reactions[emoji]) ? [...reactions[emoji]] : [];
-    const idx = list.indexOf(actorClientId);
-    if (idx >= 0) {
-      list.splice(idx, 1);
-    } else {
-      list.push(actorClientId);
-    }
-    if (list.length === 0) {
-      delete reactions[emoji];
-    } else {
-      reactions[emoji] = list;
-    }
-    return { ...item, reactions };
-  });
-}
-
 export default function App() {
   const clientId = useMemo(() => getOrCreateClientId(), []);
 
@@ -135,7 +80,7 @@ export default function App() {
   }, []);
 
   const [mode, setMode] = useState<"create" | "join">(initialRoomFromUrl ? "join" : "create");
-  const [nickname, setNickname] = useState(() => sessionStorage.getItem("chat_nickname") || "");
+  const [nickname, setNickname] = useState(() => localStorage.getItem("chat_nickname") || "");
   const [roomCodeInput, setRoomCodeInput] = useState(() => initialRoomFromUrl || generateRoomCode());
   const [passcodeInput, setPasscodeInput] = useState("");
   const [joinError, setJoinError] = useState("");
@@ -143,8 +88,8 @@ export default function App() {
 
   const [activeRoomCode, setActiveRoomCode] = useState<string | null>(null);
   const [partner, setPartner] = useState<ChatUser | null>(null);
-  const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>("idle");
-  const [timeline, setTimeline] = useState<TimelineItem[]>([]);
+  const [isConnected, setIsConnected] = useState(true);
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [partnerTyping, setPartnerTyping] = useState<string | null>(null);
 
   const [draft, setDraft] = useState("");
@@ -155,89 +100,46 @@ export default function App() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const typingTimeoutRef = useRef<number | null>(null);
   const isTypingRef = useRef(false);
-  const timelineRef = useRef<TimelineItem[]>([]);
-  timelineRef.current = timeline;
+  const messagesRef = useRef<ChatMessage[]>([]);
+  messagesRef.current = messages;
 
-  const p2pRef = useRef<P2PChatClient | null>(null);
+  const chatRef = useRef<FirebaseChatClient | null>(null);
 
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
     localStorage.setItem("chat_theme", theme);
   }, [theme]);
 
+  const markUnreadAsRead = (list: ChatMessage[]) => {
+    if (document.visibilityState !== "visible") return;
+    const unreadIds = list
+      .filter((m) => m.senderClientId !== clientId && !m.readBy.includes(clientId))
+      .map((m) => m.id);
+    if (unreadIds.length > 0) {
+      chatRef.current?.markRead(unreadIds);
+    }
+  };
+
   useEffect(() => {
-    const client = new P2PChatClient(
-      {
-        onPartnerChanged: (nextPartner) => {
-          setPartner(nextPartner);
-        },
-        onStatusChanged: (status) => {
-          setConnectionStatus(status);
-        },
-        onSyncMessages: (incoming) => {
-          setTimeline((prev) => {
-            const existingIds = new Set(
-              prev.filter((item) => item.kind === "message").map((item) => item.id)
-            );
-            const missing: TimelineItem[] = incoming
-              .filter((m) => !existingIds.has(m.id))
-              .map((m) => ({ ...m, kind: "message" }));
-            return missing.length > 0 ? [...prev, ...missing] : prev;
-          });
-        },
-        onMessage: (msg) => {
-          setTimeline((prev) => {
-            if (prev.some((item) => item.kind === "message" && item.id === msg.id)) return prev;
-            return [...prev, { ...msg, kind: "message" }];
-          });
-          if (msg.senderClientId !== clientId && document.visibilityState === "visible") {
-            client.sendMarkRead([msg.id]);
-          }
-        },
-        onSystemMessage: (text) => {
-          setTimeline((prev) => [
-            ...prev,
-            {
-              id: `sys-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-              kind: "system",
-              text,
-              timestamp: Date.now(),
-            },
-          ]);
-        },
-        onPartnerTyping: (name) => {
-          setPartnerTyping(name);
-        },
-        onMessagesRead: (readerClientId, messageIds) => {
-          const idSet = new Set(messageIds);
-          setTimeline((prev) =>
-            prev.map((item) => {
-              if (item.kind !== "message" || !idSet.has(item.id)) return item;
-              if (item.readBy.includes(readerClientId)) return item;
-              return { ...item, readBy: [...item.readBy, readerClientId] };
-            })
-          );
-        },
-        onReactionToggle: (messageId, emoji, actorClientId) => {
-          setTimeline((prev) => applyReactionToggle(prev, messageId, emoji, actorClientId));
-        },
+    const client = new FirebaseChatClient({
+      onPartnerChanged: (nextPartner) => {
+        setPartner(nextPartner);
       },
-      () =>
-        timelineRef.current
-          .filter((item): item is ChatMessage & { kind: "message" } => item.kind === "message")
-          .slice(-200)
-          .map(({ kind: _k, ...rest }) => rest)
-    );
+      onConnectedChanged: (connected) => {
+        setIsConnected(connected);
+      },
+      onMessagesUpdated: (list) => {
+        setMessages(list);
+        markUnreadAsRead(list);
+      },
+      onPartnerTyping: (name) => {
+        setPartnerTyping(name);
+      },
+    });
 
-    p2pRef.current = client;
+    chatRef.current = client;
 
-    // Release PeerJS ID cleanly on refresh so host can immediately reclaim it
-    const onBeforeUnload = () => {
-      client.destroy();
-    };
-    window.addEventListener("beforeunload", onBeforeUnload);
-
-    // Auto-rejoin active room after page refresh
+    // Auto-rejoin saved room on page refresh or revisit
     const saved = loadSavedSession();
     if (saved) {
       const urlRoom = new URLSearchParams(window.location.search).get("room")?.toUpperCase();
@@ -245,115 +147,48 @@ export default function App() {
         setNickname(saved.nickname);
         setRoomCodeInput(saved.roomCode);
         setPasscodeInput(saved.passcode);
-        setMode(saved.mode);
-        setActiveRoomCode(saved.roomCode);
-        setTimeline(loadSavedTimeline(saved.roomCode));
-        setConnectionStatus("reconnecting");
+        setIsJoining(true);
 
-        (async () => {
-          if (saved.mode === "create") {
-            let res: { ok: boolean; roomCode?: string; error?: string } = { ok: false };
-            for (let attempt = 0; attempt < 4; attempt++) {
-              res = await client.createRoom({
-                roomCode: saved.roomCode,
-                nickname: saved.nickname,
-                passcode: saved.passcode,
-                clientId,
-              });
-              if (res.ok) break;
-              await new Promise((r) => setTimeout(r, 1200));
-            }
-            if (!res.ok) {
-              saveSession(null);
-              setActiveRoomCode(null);
-              setJoinError(res.error || "방 복구에 실패했습니다. 다시 입장해주세요.");
-            }
-          } else {
-            const res = await client.joinRoom({
-              roomCode: saved.roomCode,
-              nickname: saved.nickname,
-              passcode: saved.passcode,
-              clientId,
-            });
-            if (res.ok) {
-              setPartner(res.partner || null);
-              if (res.messages && res.messages.length > 0) {
-                setTimeline((prev) => {
-                  const existingIds = new Set(
-                    prev.filter((item) => item.kind === "message").map((item) => item.id)
-                  );
-                  const missing: TimelineItem[] = res.messages!
-                    .filter((m) => !existingIds.has(m.id))
-                    .map((m) => ({ ...m, kind: "message" }));
-                  return missing.length > 0 ? [...prev, ...missing] : prev;
-                });
-              }
+        client
+          .enterRoom({
+            mode: "join",
+            roomCode: saved.roomCode,
+            nickname: saved.nickname,
+            passcode: saved.passcode,
+            clientId,
+          })
+          .then((res) => {
+            setIsJoining(false);
+            if (res.ok && res.roomCode) {
+              setActiveRoomCode(res.roomCode);
+              const url = new URL(window.location.href);
+              url.searchParams.set("room", res.roomCode);
+              window.history.replaceState({}, "", url.toString());
             } else {
               saveSession(null);
-              setActiveRoomCode(null);
-              setJoinError(res.error || "방 재입장에 실패했습니다.");
             }
-          }
-        })();
+          });
       }
     }
 
     return () => {
-      window.removeEventListener("beforeunload", onBeforeUnload);
-      client.destroy();
+      client.cleanupListeners();
     };
   }, [clientId]);
 
   useEffect(() => {
-    if (activeRoomCode) {
-      saveTimeline(activeRoomCode, timeline);
-    }
-  }, [activeRoomCode, timeline]);
-
-  const markPartnerMessagesRead = (items: TimelineItem[]) => {
-    if (!activeRoomCode || document.visibilityState !== "visible") return;
-    const unreadIds = items
-      .filter(
-        (item): item is ChatMessage & { kind: "message" } =>
-          item.kind === "message" &&
-          item.senderClientId !== clientId &&
-          !item.readBy.includes(clientId)
-      )
-      .map((m) => m.id);
-
-    if (unreadIds.length > 0) {
-      p2pRef.current?.sendMarkRead(unreadIds);
-      setTimeline((prev) =>
-        prev.map((item) => {
-          if (item.kind !== "message" || !unreadIds.includes(item.id)) return item;
-          if (item.readBy.includes(clientId)) return item;
-          return { ...item, readBy: [...item.readBy, clientId] };
-        })
-      );
-    }
-  };
-
-  useEffect(() => {
     const onVisibility = () => {
       if (document.visibilityState === "visible") {
-        p2pRef.current?.ensureConnected();
-        markPartnerMessagesRead(timelineRef.current);
+        markUnreadAsRead(messagesRef.current);
       }
     };
-    const onOnline = () => {
-      p2pRef.current?.ensureConnected();
-    };
     document.addEventListener("visibilitychange", onVisibility);
-    window.addEventListener("online", onOnline);
-    return () => {
-      document.removeEventListener("visibilitychange", onVisibility);
-      window.removeEventListener("online", onOnline);
-    };
+    return () => document.removeEventListener("visibilitychange", onVisibility);
   });
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [timeline, partnerTyping]);
+  }, [messages, partnerTyping]);
 
   const handleJoinSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -370,82 +205,42 @@ export default function App() {
       return;
     }
 
-    const client = p2pRef.current;
+    const client = chatRef.current;
     if (!client) return;
 
     setIsJoining(true);
-    sessionStorage.setItem("chat_nickname", trimmedName);
+    localStorage.setItem("chat_nickname", trimmedName);
 
-    if (mode === "create") {
-      const res = await client.createRoom({
-        roomCode: trimmedCode,
-        nickname: trimmedName,
-        passcode: passcodeInput.trim(),
-        clientId,
-      });
-      setIsJoining(false);
-      if (!res.ok || !res.roomCode) {
-        setJoinError(res.error || "방 생성에 실패했습니다.");
-        return;
-      }
-      setActiveRoomCode(res.roomCode);
-      setPartner(null);
-      setTimeline(loadSavedTimeline(res.roomCode));
-      setPartnerTyping(null);
-      saveSession({
-        mode: "create",
-        roomCode: res.roomCode,
-        nickname: trimmedName,
-        passcode: passcodeInput.trim(),
-      });
+    const res = await client.enterRoom({
+      mode,
+      roomCode: trimmedCode,
+      nickname: trimmedName,
+      passcode: passcodeInput.trim(),
+      clientId,
+    });
 
-      const url = new URL(window.location.href);
-      url.searchParams.set("room", res.roomCode);
-      window.history.replaceState({}, "", url.toString());
-    } else {
-      const res = await client.joinRoom({
-        roomCode: trimmedCode,
-        nickname: trimmedName,
-        passcode: passcodeInput.trim(),
-        clientId,
-      });
-      setIsJoining(false);
-      if (!res.ok || !res.roomCode) {
-        setJoinError(res.error || "입장에 실패했습니다.");
-        return;
-      }
-      const syncedTimeline: TimelineItem[] = (res.messages || []).map((m) => ({
-        ...m,
-        kind: "message",
-      }));
-      setActiveRoomCode(res.roomCode);
-      setPartner(res.partner || null);
-      setTimeline(syncedTimeline);
-      setPartnerTyping(null);
-      saveSession({
-        mode: "join",
-        roomCode: res.roomCode,
-        nickname: trimmedName,
-        passcode: passcodeInput.trim(),
-      });
-
-      const url = new URL(window.location.href);
-      url.searchParams.set("room", res.roomCode);
-      window.history.replaceState({}, "", url.toString());
-
-      const unreadIds = (res.messages || [])
-        .filter((m) => m.senderClientId !== clientId && !m.readBy.includes(clientId))
-        .map((m) => m.id);
-      if (unreadIds.length > 0) {
-        client.sendMarkRead(unreadIds);
-      }
+    setIsJoining(false);
+    if (!res.ok || !res.roomCode) {
+      setJoinError(res.error || "입장에 실패했습니다.");
+      return;
     }
+
+    setActiveRoomCode(res.roomCode);
+    saveSession({
+      roomCode: res.roomCode,
+      nickname: trimmedName,
+      passcode: passcodeInput.trim(),
+    });
+
+    const url = new URL(window.location.href);
+    url.searchParams.set("room", res.roomCode);
+    window.history.replaceState({}, "", url.toString());
   };
 
   const emitTyping = (typing: boolean) => {
     if (isTypingRef.current !== typing) {
       isTypingRef.current = typing;
-      p2pRef.current?.sendTyping(typing);
+      chatRef.current?.setTyping(typing);
     }
   };
 
@@ -464,11 +259,6 @@ export default function App() {
     }
   };
 
-  const pushLocalAndSend = (msg: ChatMessage) => {
-    setTimeline((prev) => [...prev, { ...msg, kind: "message" }]);
-    p2pRef.current?.sendMessage(msg);
-  };
-
   const sendTextMessage = () => {
     const text = draft.trim();
     if (!text) return;
@@ -476,15 +266,8 @@ export default function App() {
     emitTyping(false);
     if (typingTimeoutRef.current) window.clearTimeout(typingTimeoutRef.current);
 
-    pushLocalAndSend({
-      id: `msg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-      senderClientId: clientId,
-      senderNickname: nickname.trim() || "나",
-      type: "text",
-      text,
-      timestamp: Date.now(),
-      readBy: [clientId],
-      reactions: {},
+    chatRef.current?.sendMessage({ type: "text", text }).catch(() => {
+      alert("메시지 전송에 실패했습니다. 네트워크 상태를 확인해주세요.");
     });
   };
 
@@ -497,16 +280,7 @@ export default function App() {
   };
 
   const sendHeartPing = () => {
-    pushLocalAndSend({
-      id: `msg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-      senderClientId: clientId,
-      senderNickname: nickname.trim() || "나",
-      type: "heart",
-      text: "💓",
-      timestamp: Date.now(),
-      readBy: [clientId],
-      reactions: {},
-    });
+    chatRef.current?.sendMessage({ type: "heart", text: "💓" }).catch(() => {});
   };
 
   const handleImageSelect = (e: ChangeEvent<HTMLInputElement>) => {
@@ -527,24 +301,17 @@ export default function App() {
     reader.onload = () => {
       const result = typeof reader.result === "string" ? reader.result : "";
       if (!result) return;
-      pushLocalAndSend({
-        id: `msg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-        senderClientId: clientId,
-        senderNickname: nickname.trim() || "나",
-        type: "image",
-        text: "",
-        imageData: result,
-        timestamp: Date.now(),
-        readBy: [clientId],
-        reactions: {},
-      });
+      chatRef.current
+        ?.sendMessage({ type: "image", text: "", imageData: result })
+        .catch(() => alert("이미지 전송에 실패했습니다."));
     };
     reader.readAsDataURL(file);
   };
 
-  const handleToggleReaction = (messageId: string, emoji: string) => {
-    setTimeline((prev) => applyReactionToggle(prev, messageId, emoji, clientId));
-    p2pRef.current?.sendToggleReaction(messageId, emoji);
+  const handleToggleReaction = (msg: ChatMessage, emoji: string) => {
+    const currentUsers = msg.reactions?.[emoji] || [];
+    const alreadyReacted = currentUsers.includes(clientId);
+    chatRef.current?.toggleReaction(msg.id, emoji, alreadyReacted);
   };
 
   const handleCopyInviteLink = async () => {
@@ -559,16 +326,12 @@ export default function App() {
     }
   };
 
-  const handleLeaveRoom = () => {
+  const handleLeaveRoom = async () => {
     saveSession(null);
-    if (activeRoomCode) {
-      sessionStorage.removeItem(`private_chat_timeline_${activeRoomCode}`);
-    }
-    p2pRef.current?.leave();
+    await chatRef.current?.leave();
     setActiveRoomCode(null);
     setPartner(null);
-    setConnectionStatus("idle");
-    setTimeline([]);
+    setMessages([]);
     setPartnerTyping(null);
     const url = new URL(window.location.href);
     url.searchParams.delete("room");
@@ -583,11 +346,11 @@ export default function App() {
             <div>
               <div className="lobby-badge">
                 <Lock size={12} />
-                1:1 P2P 암호화 · 최대 2명
+                1:1 전용 · 실시간 동기화
               </div>
               <h1 className="lobby-title">우리만의 채팅방</h1>
               <p className="lobby-subtitle">
-                서버에 기록이 남지 않는 둘만의 실시간 비공개 대화방입니다.
+                둘만 들어올 수 있는 미니멀한 비공개 대화방입니다.
               </p>
             </div>
             <button
@@ -704,36 +467,22 @@ export default function App() {
       <div className="chat-card">
         <header className="chat-header">
           <div className="partner-info">
-            <span
-              className={`status-dot ${
-                connectionStatus === "connected" ? "online" : ""
-              }`}
-            />
+            <span className={`status-dot ${partner && isConnected ? "online" : ""}`} />
             <div style={{ minWidth: 0 }}>
               <div className="partner-name">
-                {partner ? partner.nickname : "상대방 대기 중..."}
+                {partner ? partner.nickname : "우리만의 대화방"}
               </div>
               <div className="partner-sub">
-                {connectionStatus === "connected"
-                  ? "P2P 직접 연결됨"
-                  : connectionStatus === "reconnecting"
-                    ? "일시 끊김 · 자동 재연결 중..."
-                    : "초대 링크를 공유해 주세요"}
+                {!isConnected
+                  ? "네트워크 재연결 중..."
+                  : partner
+                    ? "현재 접속 중"
+                    : "상대방 오프라인 (메시지를 남겨둘 수 있어요)"}
               </div>
             </div>
           </div>
 
           <div className="header-actions">
-            {connectionStatus === "reconnecting" && (
-              <button
-                type="button"
-                className="icon-btn ghost"
-                onClick={() => p2pRef.current?.ensureConnected()}
-                title="다시 연결"
-              >
-                <RefreshCw size={16} />
-              </button>
-            )}
             <button
               type="button"
               className="room-pill"
@@ -765,7 +514,7 @@ export default function App() {
         </header>
 
         <main className="messages-area">
-          {timeline.length === 0 && (
+          {messages.length === 0 && (
             <div className="empty-state">
               <div className="empty-state-icon">
                 <MessageCircleHeart size={22} />
@@ -777,15 +526,7 @@ export default function App() {
             </div>
           )}
 
-          {timeline.map((item) => {
-            if (item.kind === "system") {
-              return (
-                <div key={item.id} className="system-msg">
-                  {item.text}
-                </div>
-              );
-            }
-
+          {messages.map((item) => {
             const isMe = item.senderClientId === clientId;
             const isReadByPartner = item.readBy.some((id) => id !== item.senderClientId);
             const reactionEntries = Object.entries(item.reactions || {});
@@ -821,7 +562,7 @@ export default function App() {
                         key={emoji}
                         type="button"
                         className="reaction-btn"
-                        onClick={() => handleToggleReaction(item.id, emoji)}
+                        onClick={() => handleToggleReaction(item, emoji)}
                       >
                         {emoji}
                       </button>
@@ -836,7 +577,7 @@ export default function App() {
                         key={emoji}
                         type="button"
                         className={`reaction-chip ${userIds.includes(clientId) ? "active" : ""}`}
-                        onClick={() => handleToggleReaction(item.id, emoji)}
+                        onClick={() => handleToggleReaction(item, emoji)}
                       >
                         <span>{emoji}</span>
                         <span>{userIds.length}</span>
