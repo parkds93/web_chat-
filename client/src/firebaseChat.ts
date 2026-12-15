@@ -9,6 +9,7 @@ import {
   query,
   ref,
   remove,
+  serverTimestamp,
   set,
   update,
   type Unsubscribe,
@@ -211,14 +212,16 @@ export class FirebaseChatClient {
     });
     this.unsubscribers.push(unsubTyping);
 
-    // 4. Messages (last 200 messages, real-time synced)
+    // 4. Messages (last 200 messages, ordered by Firebase server-synced push keys)
     const messagesQuery = query(ref(db, `rooms/${code}/messages`), limitToLast(200));
     const unsubMessages = onValue(messagesQuery, (snap) => {
-      const val = (snap.val() || {}) as Record<string, RawFirebaseMessage>;
-      const list = Object.values(val)
-        .filter((m) => m && m.id)
-        .map(toChatMessage)
-        .sort((a, b) => a.timestamp - b.timestamp);
+      const list: ChatMessage[] = [];
+      snap.forEach((child) => {
+        const raw = child.val() as RawFirebaseMessage | null;
+        if (raw && raw.id) {
+          list.push(toChatMessage(raw));
+        }
+      });
       this.callbacks.onMessagesUpdated(list);
     });
     this.unsubscribers.push(unsubMessages);
@@ -234,13 +237,13 @@ export class FirebaseChatClient {
     const newMsgRef = push(messagesRef);
     const id = newMsgRef.key || `msg-${Date.now()}`;
 
-    const raw: RawFirebaseMessage = {
+    const raw: Record<string, unknown> = {
       id,
       senderClientId: this.selfUser.clientId,
       senderNickname: this.selfUser.nickname,
       type: payload.type,
       text: payload.type === "heart" ? "💓" : payload.text,
-      timestamp: Date.now(),
+      timestamp: serverTimestamp(),
       readBy: { [this.selfUser.clientId]: true },
     };
     if (payload.type === "image" && payload.imageData) {
