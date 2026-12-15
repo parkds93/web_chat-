@@ -17,6 +17,68 @@ import { getOrCreateClientId, P2PChatClient, type ConnectionStatus } from "./p2p
 import type { ChatMessage, ChatUser, TimelineItem } from "./types";
 
 const QUICK_REACTIONS = ["❤️", "😂", "👍", "🥺"];
+const SESSION_KEY = "private_chat_active_session";
+
+interface SavedSession {
+  mode: "create" | "join";
+  roomCode: string;
+  nickname: string;
+  passcode: string;
+}
+
+function loadSavedSession(): SavedSession | null {
+  try {
+    const raw = sessionStorage.getItem(SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as SavedSession;
+    if (parsed && parsed.roomCode && parsed.nickname && (parsed.mode === "create" || parsed.mode === "join")) {
+      return parsed;
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+function saveSession(session: SavedSession | null) {
+  try {
+    if (!session) {
+      sessionStorage.removeItem(SESSION_KEY);
+    } else {
+      sessionStorage.setItem(SESSION_KEY, JSON.stringify(session));
+    }
+  } catch {
+    // ignore
+  }
+}
+
+function loadSavedTimeline(roomCode: string): TimelineItem[] {
+  try {
+    const raw = sessionStorage.getItem(`private_chat_timeline_${roomCode}`);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveTimeline(roomCode: string, items: TimelineItem[]) {
+  try {
+    // Keep last 120 items; drop large inline images only if storage quota is exceeded
+    const trimmed = items.slice(-120);
+    sessionStorage.setItem(`private_chat_timeline_${roomCode}`, JSON.stringify(trimmed));
+  } catch {
+    try {
+      const textOnly = items
+        .slice(-80)
+        .filter((item) => item.kind !== "message" || item.type !== "image");
+      sessionStorage.setItem(`private_chat_timeline_${roomCode}`, JSON.stringify(textOnly));
+    } catch {
+      // ignore quota errors
+    }
+  }
+}
 
 function generateRoomCode(): string {
   const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -168,10 +230,85 @@ export default function App() {
     );
 
     p2pRef.current = client;
+
+    // Release PeerJS ID cleanly on refresh so host can immediately reclaim it
+    const onBeforeUnload = () => {
+      client.destroy();
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+
+    // Auto-rejoin active room after page refresh
+    const saved = loadSavedSession();
+    if (saved) {
+      const urlRoom = new URLSearchParams(window.location.search).get("room")?.toUpperCase();
+      if (!urlRoom || urlRoom === saved.roomCode) {
+        setNickname(saved.nickname);
+        setRoomCodeInput(saved.roomCode);
+        setPasscodeInput(saved.passcode);
+        setMode(saved.mode);
+        setActiveRoomCode(saved.roomCode);
+        setTimeline(loadSavedTimeline(saved.roomCode));
+        setConnectionStatus("reconnecting");
+
+        (async () => {
+          if (saved.mode === "create") {
+            let res: { ok: boolean; roomCode?: string; error?: string } = { ok: false };
+            for (let attempt = 0; attempt < 4; attempt++) {
+              res = await client.createRoom({
+                roomCode: saved.roomCode,
+                nickname: saved.nickname,
+                passcode: saved.passcode,
+                clientId,
+              });
+              if (res.ok) break;
+              await new Promise((r) => setTimeout(r, 1200));
+            }
+            if (!res.ok) {
+              saveSession(null);
+              setActiveRoomCode(null);
+              setJoinError(res.error || "방 복구에 실패했습니다. 다시 입장해주세요.");
+            }
+          } else {
+            const res = await client.joinRoom({
+              roomCode: saved.roomCode,
+              nickname: saved.nickname,
+              passcode: saved.passcode,
+              clientId,
+            });
+            if (res.ok) {
+              setPartner(res.partner || null);
+              if (res.messages && res.messages.length > 0) {
+                setTimeline((prev) => {
+                  const existingIds = new Set(
+                    prev.filter((item) => item.kind === "message").map((item) => item.id)
+                  );
+                  const missing: TimelineItem[] = res.messages!
+                    .filter((m) => !existingIds.has(m.id))
+                    .map((m) => ({ ...m, kind: "message" }));
+                  return missing.length > 0 ? [...prev, ...missing] : prev;
+                });
+              }
+            } else {
+              saveSession(null);
+              setActiveRoomCode(null);
+              setJoinError(res.error || "방 재입장에 실패했습니다.");
+            }
+          }
+        })();
+      }
+    }
+
     return () => {
+      window.removeEventListener("beforeunload", onBeforeUnload);
       client.destroy();
     };
   }, [clientId]);
+
+  useEffect(() => {
+    if (activeRoomCode) {
+      saveTimeline(activeRoomCode, timeline);
+    }
+  }, [activeRoomCode, timeline]);
 
   const markPartnerMessagesRead = (items: TimelineItem[]) => {
     if (!activeRoomCode || document.visibilityState !== "visible") return;
@@ -253,8 +390,14 @@ export default function App() {
       }
       setActiveRoomCode(res.roomCode);
       setPartner(null);
-      setTimeline([]);
+      setTimeline(loadSavedTimeline(res.roomCode));
       setPartnerTyping(null);
+      saveSession({
+        mode: "create",
+        roomCode: res.roomCode,
+        nickname: trimmedName,
+        passcode: passcodeInput.trim(),
+      });
 
       const url = new URL(window.location.href);
       url.searchParams.set("room", res.roomCode);
@@ -279,6 +422,12 @@ export default function App() {
       setPartner(res.partner || null);
       setTimeline(syncedTimeline);
       setPartnerTyping(null);
+      saveSession({
+        mode: "join",
+        roomCode: res.roomCode,
+        nickname: trimmedName,
+        passcode: passcodeInput.trim(),
+      });
 
       const url = new URL(window.location.href);
       url.searchParams.set("room", res.roomCode);
@@ -411,9 +560,14 @@ export default function App() {
   };
 
   const handleLeaveRoom = () => {
+    saveSession(null);
+    if (activeRoomCode) {
+      sessionStorage.removeItem(`private_chat_timeline_${activeRoomCode}`);
+    }
     p2pRef.current?.leave();
     setActiveRoomCode(null);
     setPartner(null);
+    setConnectionStatus("idle");
     setTimeline([]);
     setPartnerTyping(null);
     const url = new URL(window.location.href);
