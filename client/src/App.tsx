@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent, type KeyboardEvent } from "react";
 import {
+  Bell,
+  BellOff,
   Check,
   Copy,
   Dices,
@@ -13,7 +15,14 @@ import {
   Sun,
 } from "lucide-react";
 import { FirebaseChatClient, getOrCreateClientId } from "./firebaseChat";
+import {
+  playNotificationChime,
+  requestNotificationPermission,
+  showBrowserNotification,
+} from "./notifications";
 import type { ChatMessage, ChatUser } from "./types";
+
+const BASE_TITLE = "우리만의 1:1 채팅";
 
 const QUICK_REACTIONS = ["❤️", "😂", "👍", "🥺"];
 const SESSION_KEY = "private_chat_active_session_v2";
@@ -95,6 +104,10 @@ export default function App() {
   const [draft, setDraft] = useState("");
   const [copiedLink, setCopiedLink] = useState(false);
   const [lightboxSrc, setLightboxSrc] = useState<string | null>(null);
+  const [notificationsEnabled, setNotificationsEnabled] = useState<boolean>(() => {
+    const saved = localStorage.getItem("chat_notifications_enabled");
+    return saved !== "false";
+  });
 
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -102,6 +115,11 @@ export default function App() {
   const isTypingRef = useRef(false);
   const messagesRef = useRef<ChatMessage[]>([]);
   messagesRef.current = messages;
+  const notificationsEnabledRef = useRef(notificationsEnabled);
+  notificationsEnabledRef.current = notificationsEnabled;
+  const hasInitializedMessagesRef = useRef(false);
+  const knownMessageIdsRef = useRef<Set<string>>(new Set());
+  const unreadTabCountRef = useRef(0);
 
   const chatRef = useRef<FirebaseChatClient | null>(null);
 
@@ -129,6 +147,35 @@ export default function App() {
         setIsConnected(connected);
       },
       onMessagesUpdated: (list) => {
+        if (!hasInitializedMessagesRef.current) {
+          knownMessageIdsRef.current = new Set(list.map((m) => m.id));
+          hasInitializedMessagesRef.current = true;
+        } else {
+          const newPartnerMessages = list.filter(
+            (m) => m.senderClientId !== clientId && !knownMessageIdsRef.current.has(m.id)
+          );
+          for (const m of list) {
+            knownMessageIdsRef.current.add(m.id);
+          }
+
+          if (newPartnerMessages.length > 0 && notificationsEnabledRef.current) {
+            playNotificationChime();
+            const latest = newPartnerMessages[newPartnerMessages.length - 1];
+            const preview =
+              latest.type === "heart"
+                ? "💓 하트를 보냈어요"
+                : latest.type === "image"
+                  ? "📷 사진을 보냈어요"
+                  : latest.text;
+
+            if (document.hidden) {
+              unreadTabCountRef.current += newPartnerMessages.length;
+              document.title = `(${unreadTabCountRef.current}) ${latest.senderNickname}: ${preview.slice(0, 20)}`;
+              showBrowserNotification(latest.senderNickname, preview);
+            }
+          }
+        }
+
         setMessages(list);
         markUnreadAsRead(list);
       },
@@ -179,6 +226,8 @@ export default function App() {
   useEffect(() => {
     const onVisibility = () => {
       if (document.visibilityState === "visible") {
+        unreadTabCountRef.current = 0;
+        document.title = BASE_TITLE;
         markUnreadAsRead(messagesRef.current);
       }
     };
@@ -210,6 +259,12 @@ export default function App() {
 
     setIsJoining(true);
     localStorage.setItem("chat_nickname", trimmedName);
+    hasInitializedMessagesRef.current = false;
+    knownMessageIdsRef.current.clear();
+
+    if (notificationsEnabledRef.current) {
+      requestNotificationPermission();
+    }
 
     const res = await client.enterRoom({
       mode,
@@ -326,8 +381,27 @@ export default function App() {
     }
   };
 
+  const handleToggleNotifications = async () => {
+    if (!notificationsEnabled) {
+      setNotificationsEnabled(true);
+      localStorage.setItem("chat_notifications_enabled", "true");
+      const perm = await requestNotificationPermission();
+      playNotificationChime();
+      if (perm === "denied") {
+        alert("브라우저 설정에서 알림이 차단되어 있습니다. 알림음과 탭 표시는 계속 작동합니다.");
+      }
+    } else {
+      setNotificationsEnabled(false);
+      localStorage.setItem("chat_notifications_enabled", "false");
+    }
+  };
+
   const handleLeaveRoom = async () => {
     saveSession(null);
+    hasInitializedMessagesRef.current = false;
+    knownMessageIdsRef.current.clear();
+    unreadTabCountRef.current = 0;
+    document.title = BASE_TITLE;
     await chatRef.current?.leave();
     setActiveRoomCode(null);
     setPartner(null);
@@ -491,6 +565,16 @@ export default function App() {
             >
               <span>#{activeRoomCode}</span>
               {copiedLink ? <Check size={14} color="var(--online)" /> : <Copy size={14} />}
+            </button>
+
+            <button
+              type="button"
+              className="icon-btn ghost"
+              onClick={handleToggleNotifications}
+              title={notificationsEnabled ? "알림 끄기" : "알림 켜기"}
+              style={{ color: notificationsEnabled ? "var(--accent)" : undefined }}
+            >
+              {notificationsEnabled ? <Bell size={17} /> : <BellOff size={17} />}
             </button>
 
             <button
