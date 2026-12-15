@@ -9,10 +9,11 @@ import {
   LogOut,
   MessageCircleHeart,
   Moon,
+  RefreshCw,
   Send,
   Sun,
 } from "lucide-react";
-import { getOrCreateClientId, P2PChatClient } from "./p2p";
+import { getOrCreateClientId, P2PChatClient, type ConnectionStatus } from "./p2p";
 import type { ChatMessage, ChatUser, TimelineItem } from "./types";
 
 const QUICK_REACTIONS = ["❤️", "😂", "👍", "🥺"];
@@ -80,6 +81,7 @@ export default function App() {
 
   const [activeRoomCode, setActiveRoomCode] = useState<string | null>(null);
   const [partner, setPartner] = useState<ChatUser | null>(null);
+  const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>("idle");
   const [timeline, setTimeline] = useState<TimelineItem[]>([]);
   const [partnerTyping, setPartnerTyping] = useState<string | null>(null);
 
@@ -107,8 +109,25 @@ export default function App() {
         onPartnerChanged: (nextPartner) => {
           setPartner(nextPartner);
         },
+        onStatusChanged: (status) => {
+          setConnectionStatus(status);
+        },
+        onSyncMessages: (incoming) => {
+          setTimeline((prev) => {
+            const existingIds = new Set(
+              prev.filter((item) => item.kind === "message").map((item) => item.id)
+            );
+            const missing: TimelineItem[] = incoming
+              .filter((m) => !existingIds.has(m.id))
+              .map((m) => ({ ...m, kind: "message" }));
+            return missing.length > 0 ? [...prev, ...missing] : prev;
+          });
+        },
         onMessage: (msg) => {
-          setTimeline((prev) => [...prev, { ...msg, kind: "message" }]);
+          setTimeline((prev) => {
+            if (prev.some((item) => item.kind === "message" && item.id === msg.id)) return prev;
+            return [...prev, { ...msg, kind: "message" }];
+          });
           if (msg.senderClientId !== clientId && document.visibilityState === "visible") {
             client.sendMarkRead([msg.id]);
           }
@@ -139,9 +158,6 @@ export default function App() {
         },
         onReactionToggle: (messageId, emoji, actorClientId) => {
           setTimeline((prev) => applyReactionToggle(prev, messageId, emoji, actorClientId));
-        },
-        onDisconnected: () => {
-          // System message is already appended by P2PChatClient
         },
       },
       () =>
@@ -183,11 +199,19 @@ export default function App() {
   useEffect(() => {
     const onVisibility = () => {
       if (document.visibilityState === "visible") {
+        p2pRef.current?.ensureConnected();
         markPartnerMessagesRead(timelineRef.current);
       }
     };
+    const onOnline = () => {
+      p2pRef.current?.ensureConnected();
+    };
     document.addEventListener("visibilitychange", onVisibility);
-    return () => document.removeEventListener("visibilitychange", onVisibility);
+    window.addEventListener("online", onOnline);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("online", onOnline);
+    };
   });
 
   useEffect(() => {
@@ -526,18 +550,36 @@ export default function App() {
       <div className="chat-card">
         <header className="chat-header">
           <div className="partner-info">
-            <span className={`status-dot ${partner ? "online" : ""}`} />
+            <span
+              className={`status-dot ${
+                connectionStatus === "connected" ? "online" : ""
+              }`}
+            />
             <div style={{ minWidth: 0 }}>
               <div className="partner-name">
                 {partner ? partner.nickname : "상대방 대기 중..."}
               </div>
               <div className="partner-sub">
-                {partner ? "P2P 직접 연결됨" : "초대 링크를 공유해 주세요"}
+                {connectionStatus === "connected"
+                  ? "P2P 직접 연결됨"
+                  : connectionStatus === "reconnecting"
+                    ? "일시 끊김 · 자동 재연결 중..."
+                    : "초대 링크를 공유해 주세요"}
               </div>
             </div>
           </div>
 
           <div className="header-actions">
+            {connectionStatus === "reconnecting" && (
+              <button
+                type="button"
+                className="icon-btn ghost"
+                onClick={() => p2pRef.current?.ensureConnected()}
+                title="다시 연결"
+              >
+                <RefreshCw size={16} />
+              </button>
+            )}
             <button
               type="button"
               className="room-pill"

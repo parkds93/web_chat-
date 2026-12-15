@@ -4,14 +4,23 @@ import type { ChatMessage, ChatUser } from "./types";
 const PEER_PREFIX = "pds93-chat1on1-";
 
 const PEER_CONFIG = {
+  pingInterval: 5000,
   config: {
     iceServers: [
       { urls: "stun:stun.l.google.com:19302" },
       { urls: "stun:stun1.l.google.com:19302" },
+      { urls: "stun:stun2.l.google.com:19302" },
       { urls: "stun:stun.cloudflare.com:3478" },
     ],
   },
 };
+
+const HEARTBEAT_INTERVAL_MS = 7000;
+const HEARTBEAT_TIMEOUT_MS = 22000;
+const RECONNECT_DELAY_MS = 2500;
+const MAX_GUEST_RECONNECTS = 20;
+
+export type ConnectionStatus = "idle" | "waiting" | "connected" | "reconnecting";
 
 export function getOrCreateClientId(): string {
   const key = "private_chat_client_id";
@@ -38,6 +47,8 @@ type Packet =
   | { type: "hello"; nickname: string; passcode: string; clientId: string }
   | { type: "welcome"; hostUser: ChatUser; messages: ChatMessage[] }
   | { type: "reject"; reason: string }
+  | { type: "ping"; ts: number }
+  | { type: "pong"; ts: number }
   | { type: "chat_message"; message: ChatMessage }
   | { type: "typing"; clientId: string; nickname: string; isTyping: boolean }
   | { type: "mark_read"; readerClientId: string; messageIds: string[] }
@@ -46,22 +57,34 @@ type Packet =
 
 export interface P2PCallbacks {
   onPartnerChanged: (partner: ChatUser | null) => void;
+  onStatusChanged: (status: ConnectionStatus) => void;
+  onSyncMessages: (messages: ChatMessage[]) => void;
   onMessage: (msg: ChatMessage) => void;
   onSystemMessage: (text: string) => void;
   onPartnerTyping: (nickname: string | null) => void;
   onMessagesRead: (readerClientId: string, messageIds: string[]) => void;
   onReactionToggle: (messageId: string, emoji: string, actorClientId: string) => void;
-  onDisconnected: (reason?: string) => void;
 }
 
 export class P2PChatClient {
   private peer: Peer | null = null;
   private conn: DataConnection | null = null;
   private callbacks: P2PCallbacks;
+  private role: "host" | "guest" | null = null;
+  private roomCode: string | null = null;
   private selfUser: ChatUser | null = null;
   private partnerUser: ChatUser | null = null;
-  private hostPasscode = "";
+  private passcode = "";
+  private intentionalLeave = false;
+  private partnerLeftIntentionally = false;
   private getMessagesSnapshot: () => ChatMessage[];
+
+  private heartbeatTimer: number | null = null;
+  private lastPongAt = 0;
+  private reconnectTimer: number | null = null;
+  private signalingReconnectTimer: number | null = null;
+  private guestReconnectAttempts = 0;
+  private pendingMessages: ChatMessage[] = [];
 
   constructor(callbacks: P2PCallbacks, getMessagesSnapshot: () => ChatMessage[]) {
     this.callbacks = callbacks;
@@ -80,7 +103,11 @@ export class P2PChatClient {
       return { ok: false, error: "방 코드는 2자 이상 영문/숫자로 입력해주세요." };
     }
 
-    this.hostPasscode = params.passcode.trim();
+    this.role = "host";
+    this.roomCode = code;
+    this.passcode = params.passcode.trim();
+    this.intentionalLeave = false;
+    this.partnerLeftIntentionally = false;
     this.selfUser = {
       clientId: params.clientId,
       nickname: params.nickname,
@@ -107,11 +134,18 @@ export class P2PChatClient {
       this.peer = peer;
 
       peer.on("open", () => {
-        done({ ok: true, roomCode: code });
+        if (!settled) {
+          this.callbacks.onStatusChanged("waiting");
+          done({ ok: true, roomCode: code });
+        }
       });
 
       peer.on("connection", (incoming) => {
         this.handleHostIncomingConnection(incoming);
+      });
+
+      peer.on("disconnected", () => {
+        this.scheduleSignalingReconnect();
       });
 
       peer.on("error", (err) => {
@@ -126,6 +160,8 @@ export class P2PChatClient {
           } else {
             done({ ok: false, error: "방 생성 중 네트워크 오류가 발생했습니다." });
           }
+        } else if (errType === "network" || errType === "server-error" || errType === "socket-closed") {
+          this.scheduleSignalingReconnect();
         }
       });
     });
@@ -149,6 +185,12 @@ export class P2PChatClient {
       return { ok: false, error: "방 코드는 2자 이상 영문/숫자로 입력해주세요." };
     }
 
+    this.role = "guest";
+    this.roomCode = code;
+    this.passcode = params.passcode.trim();
+    this.intentionalLeave = false;
+    this.partnerLeftIntentionally = false;
+    this.guestReconnectAttempts = 0;
     this.selfUser = {
       clientId: params.clientId,
       nickname: params.nickname,
@@ -184,64 +226,13 @@ export class P2PChatClient {
       this.peer = peer;
 
       peer.on("open", () => {
-        const conn = peer.connect(targetPeerId, { reliable: true });
-        this.conn = conn;
+        if (!settled) {
+          this.connectGuestToHost(targetPeerId, (res) => done(res));
+        }
+      });
 
-        conn.on("open", () => {
-          this.sendPacket(conn, {
-            type: "hello",
-            nickname: params.nickname,
-            passcode: params.passcode.trim(),
-            clientId: params.clientId,
-          });
-        });
-
-        conn.on("data", (raw) => {
-          const packet = raw as Packet;
-          if (!settled) {
-            if (packet.type === "reject") {
-              this.destroy();
-              done({ ok: false, error: packet.reason });
-              return;
-            }
-            if (packet.type === "welcome") {
-              this.partnerUser = packet.hostUser;
-              this.callbacks.onPartnerChanged(packet.hostUser);
-              done({
-                ok: true,
-                roomCode: code,
-                partner: packet.hostUser,
-                messages: packet.messages || [],
-              });
-              return;
-            }
-          }
-          this.handleDataPacket(packet);
-        });
-
-        conn.on("close", () => {
-          if (!settled) {
-            this.destroy();
-            done({ ok: false, error: "방 연결이 종료되었습니다." });
-          } else {
-            const leftName = this.partnerUser?.nickname;
-            this.partnerUser = null;
-            this.conn = null;
-            this.callbacks.onPartnerChanged(null);
-            this.callbacks.onPartnerTyping(null);
-            if (leftName) {
-              this.callbacks.onSystemMessage(`${leftName}님이 방을 나갔습니다.`);
-            }
-            this.callbacks.onDisconnected("방장이 연결을 종료했습니다.");
-          }
-        });
-
-        conn.on("error", () => {
-          if (!settled) {
-            this.destroy();
-            done({ ok: false, error: "상대방과 연결하는 중 오류가 발생했습니다." });
-          }
-        });
+      peer.on("disconnected", () => {
+        this.scheduleSignalingReconnect();
       });
 
       peer.on("error", (err) => {
@@ -256,8 +247,128 @@ export class P2PChatClient {
           } else {
             done({ ok: false, error: "네트워크 연결에 실패했습니다." });
           }
+        } else if (errType === "peer-unavailable") {
+          this.scheduleGuestReconnect();
         }
       });
+    });
+  }
+
+  private connectGuestToHost(
+    targetPeerId: string,
+    onInitialResult?: (res: {
+      ok: boolean;
+      roomCode?: string;
+      partner?: ChatUser;
+      messages?: ChatMessage[];
+      error?: string;
+    }) => void
+  ) {
+    if (!this.peer || this.peer.destroyed || !this.selfUser || !this.roomCode) return;
+
+    if (this.conn) {
+      try {
+        this.conn.close();
+      } catch {
+        // ignore
+      }
+      this.conn = null;
+    }
+
+    const conn = this.peer.connect(targetPeerId, { reliable: true });
+    this.conn = conn;
+    let handshaked = false;
+
+    conn.on("open", () => {
+      if (!this.selfUser) return;
+      this.sendPacket(conn, {
+        type: "hello",
+        nickname: this.selfUser.nickname,
+        passcode: this.passcode,
+        clientId: this.selfUser.clientId,
+      });
+    });
+
+    conn.on("data", (raw) => {
+      const packet = raw as Packet;
+      this.lastPongAt = Date.now();
+
+      if (!handshaked) {
+        if (packet.type === "reject") {
+          this.intentionalLeave = true;
+          this.destroy();
+          onInitialResult?.({ ok: false, error: packet.reason });
+          return;
+        }
+        if (packet.type === "welcome") {
+          handshaked = true;
+          const wasReconnecting = this.guestReconnectAttempts > 0;
+          this.guestReconnectAttempts = 0;
+          this.partnerLeftIntentionally = false;
+          this.partnerUser = packet.hostUser;
+          this.callbacks.onPartnerChanged(packet.hostUser);
+          this.callbacks.onStatusChanged("connected");
+          this.startHeartbeat();
+          this.flushPendingMessages();
+
+          if (onInitialResult) {
+            onInitialResult({
+              ok: true,
+              roomCode: this.roomCode || undefined,
+              partner: packet.hostUser,
+              messages: packet.messages || [],
+            });
+          } else {
+            if (packet.messages && packet.messages.length > 0) {
+              this.callbacks.onSyncMessages(packet.messages);
+            }
+            if (wasReconnecting) {
+              this.callbacks.onSystemMessage("연결이 복구되었습니다.");
+            }
+          }
+          return;
+        }
+      }
+
+      this.handleDataPacket(packet);
+    });
+
+    conn.on("close", () => {
+      if (this.conn !== conn) return;
+      this.stopHeartbeat();
+      this.conn = null;
+
+      if (!handshaked && onInitialResult) {
+        this.destroy();
+        onInitialResult({ ok: false, error: "방 연결이 종료되었습니다." });
+        return;
+      }
+
+      this.callbacks.onPartnerTyping(null);
+
+      if (this.intentionalLeave) return;
+
+      if (this.partnerLeftIntentionally) {
+        const leftName = this.partnerUser?.nickname;
+        this.partnerUser = null;
+        this.callbacks.onPartnerChanged(null);
+        this.callbacks.onStatusChanged("waiting");
+        if (leftName) {
+          this.callbacks.onSystemMessage(`${leftName}님이 방을 나갔습니다.`);
+        }
+        return;
+      }
+
+      // Unexpected drop (mobile sleep, Wi-Fi/LTE switch, NAT timeout) -> auto reconnect!
+      this.callbacks.onStatusChanged("reconnecting");
+      this.scheduleGuestReconnect();
+    });
+
+    conn.on("error", () => {
+      if (!handshaked && onInitialResult) {
+        this.destroy();
+        onInitialResult({ ok: false, error: "상대방과 연결하는 중 오류가 발생했습니다." });
+      }
     });
   }
 
@@ -266,12 +377,12 @@ export class P2PChatClient {
 
     incoming.on("data", (raw) => {
       const packet = raw as Packet;
+      this.lastPongAt = Date.now();
 
       if (!handshaked) {
         if (packet.type !== "hello") return;
 
-        // Check passcode
-        if (this.hostPasscode && packet.passcode !== this.hostPasscode) {
+        if (this.passcode && packet.passcode !== this.passcode) {
           this.sendPacket(incoming, {
             type: "reject",
             reason: "비밀번호가 일치하지 않습니다.",
@@ -280,7 +391,6 @@ export class P2PChatClient {
           return;
         }
 
-        // Strict 1:1 lock: reject if another partner is already connected
         if (
           this.conn &&
           this.conn.open &&
@@ -295,12 +405,19 @@ export class P2PChatClient {
           return;
         }
 
-        // Replace stale connection if same clientId reconnected
+        const isSamePartnerReconnecting =
+          this.partnerUser && this.partnerUser.clientId === packet.clientId;
+
         if (this.conn && this.conn !== incoming) {
-          this.conn.close();
+          try {
+            this.conn.close();
+          } catch {
+            // ignore
+          }
         }
 
         handshaked = true;
+        this.partnerLeftIntentionally = false;
         this.conn = incoming;
         this.partnerUser = {
           clientId: packet.clientId,
@@ -317,7 +434,13 @@ export class P2PChatClient {
         }
 
         this.callbacks.onPartnerChanged(this.partnerUser);
-        this.callbacks.onSystemMessage(`${packet.nickname}님이 입장했습니다.`);
+        this.callbacks.onStatusChanged("connected");
+        this.startHeartbeat();
+        this.flushPendingMessages();
+
+        if (!isSamePartnerReconnecting) {
+          this.callbacks.onSystemMessage(`${packet.nickname}님이 입장했습니다.`);
+        }
         return;
       }
 
@@ -325,21 +448,34 @@ export class P2PChatClient {
     });
 
     incoming.on("close", () => {
-      if (this.conn === incoming) {
+      if (this.conn !== incoming) return;
+      this.stopHeartbeat();
+      this.conn = null;
+      this.callbacks.onPartnerTyping(null);
+
+      if (this.partnerLeftIntentionally) {
         const leftName = this.partnerUser?.nickname;
-        this.conn = null;
         this.partnerUser = null;
         this.callbacks.onPartnerChanged(null);
-        this.callbacks.onPartnerTyping(null);
+        this.callbacks.onStatusChanged("waiting");
         if (leftName) {
           this.callbacks.onSystemMessage(`${leftName}님이 나갔습니다.`);
         }
+      } else {
+        // Partner likely switched apps or had a brief network blip; wait for seamless reconnect
+        this.callbacks.onStatusChanged("reconnecting");
       }
     });
   }
 
   private handleDataPacket(packet: Packet) {
     switch (packet.type) {
+      case "ping":
+        this.sendPacket(this.conn, { type: "pong", ts: packet.ts });
+        break;
+      case "pong":
+        this.lastPongAt = Date.now();
+        break;
       case "chat_message":
         this.callbacks.onMessage(packet.message);
         break;
@@ -353,6 +489,7 @@ export class P2PChatClient {
         this.callbacks.onReactionToggle(packet.messageId, packet.emoji, packet.clientId);
         break;
       case "leave":
+        this.partnerLeftIntentionally = true;
         if (this.conn) {
           this.conn.close();
         }
@@ -360,14 +497,131 @@ export class P2PChatClient {
     }
   }
 
+  private startHeartbeat() {
+    this.stopHeartbeat();
+    this.lastPongAt = Date.now();
+
+    this.heartbeatTimer = window.setInterval(() => {
+      if (!this.conn || !this.conn.open) return;
+
+      if (Date.now() - this.lastPongAt > HEARTBEAT_TIMEOUT_MS) {
+        // Connection silently died (NAT timeout / mobile sleep)
+        try {
+          this.conn.close();
+        } catch {
+          // ignore
+        }
+        return;
+      }
+
+      this.sendPacket(this.conn, { type: "ping", ts: Date.now() });
+    }, HEARTBEAT_INTERVAL_MS);
+  }
+
+  private stopHeartbeat() {
+    if (this.heartbeatTimer !== null) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+  }
+
+  private scheduleSignalingReconnect() {
+    if (this.intentionalLeave || !this.peer || this.peer.destroyed) return;
+    if (this.signalingReconnectTimer !== null) return;
+
+    this.signalingReconnectTimer = window.setTimeout(() => {
+      this.signalingReconnectTimer = null;
+      if (this.intentionalLeave || !this.peer || this.peer.destroyed) return;
+      if (this.peer.disconnected) {
+        try {
+          this.peer.reconnect();
+        } catch {
+          // ignore
+        }
+      }
+    }, 1500);
+  }
+
+  private scheduleGuestReconnect() {
+    if (this.intentionalLeave || this.role !== "guest" || !this.roomCode) return;
+    if (this.reconnectTimer !== null) return;
+
+    if (this.guestReconnectAttempts >= MAX_GUEST_RECONNECTS) {
+      this.callbacks.onPartnerChanged(null);
+      this.callbacks.onStatusChanged("waiting");
+      this.callbacks.onSystemMessage("연결이 끊어졌습니다. 상단의 다시 연결 버튼을 눌러주세요.");
+      return;
+    }
+
+    this.guestReconnectAttempts += 1;
+    const targetPeerId = `${PEER_PREFIX}${this.roomCode.toLowerCase()}`;
+
+    this.reconnectTimer = window.setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.intentionalLeave || !this.peer || this.peer.destroyed) return;
+
+      if (this.peer.disconnected) {
+        try {
+          this.peer.reconnect();
+        } catch {
+          // ignore
+        }
+        this.scheduleGuestReconnect();
+        return;
+      }
+
+      this.connectGuestToHost(targetPeerId);
+    }, RECONNECT_DELAY_MS);
+  }
+
+  // Call when tab becomes visible or network comes back online
+  ensureConnected() {
+    if (this.intentionalLeave || !this.peer || this.peer.destroyed) return;
+
+    if (this.peer.disconnected) {
+      try {
+        this.peer.reconnect();
+      } catch {
+        // ignore
+      }
+    }
+
+    if (this.role === "guest" && (!this.conn || !this.conn.open) && this.roomCode) {
+      this.guestReconnectAttempts = 0;
+      if (this.reconnectTimer !== null) {
+        clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = null;
+      }
+      this.callbacks.onStatusChanged("reconnecting");
+      this.connectGuestToHost(`${PEER_PREFIX}${this.roomCode.toLowerCase()}`);
+    }
+  }
+
+  private flushPendingMessages() {
+    if (!this.conn || !this.conn.open || this.pendingMessages.length === 0) return;
+    const queue = [...this.pendingMessages];
+    this.pendingMessages = [];
+    for (const msg of queue) {
+      this.sendPacket(this.conn, { type: "chat_message", message: msg });
+    }
+  }
+
   private sendPacket(target: DataConnection | null, packet: Packet): boolean {
     if (!target || !target.open) return false;
-    target.send(packet);
-    return true;
+    try {
+      target.send(packet);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   sendMessage(message: ChatMessage): boolean {
-    return this.sendPacket(this.conn, { type: "chat_message", message });
+    const sent = this.sendPacket(this.conn, { type: "chat_message", message });
+    if (!sent) {
+      this.pendingMessages.push(message);
+    }
+    return sent;
   }
 
   sendTyping(isTyping: boolean) {
@@ -400,6 +654,7 @@ export class P2PChatClient {
   }
 
   leave() {
+    this.intentionalLeave = true;
     if (this.selfUser) {
       this.sendPacket(this.conn, { type: "leave", nickname: this.selfUser.nickname });
     }
@@ -407,6 +662,15 @@ export class P2PChatClient {
   }
 
   destroy() {
+    this.stopHeartbeat();
+    if (this.reconnectTimer !== null) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.signalingReconnectTimer !== null) {
+      clearTimeout(this.signalingReconnectTimer);
+      this.signalingReconnectTimer = null;
+    }
     if (this.conn) {
       try {
         this.conn.close();
@@ -424,5 +688,6 @@ export class P2PChatClient {
       this.peer = null;
     }
     this.partnerUser = null;
+    this.pendingMessages = [];
   }
 }
